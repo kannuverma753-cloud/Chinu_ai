@@ -16,3 +16,5 @@
 - Exterior meshes: [Two-Storey Wooden House](https://tevy.dev/models/village-house) v2 and [Ski Lodge](https://tevy.dev/models/ski-lodge) v1 by tevy, CC0 1.0. Texture encoding converted to PNG for the Android renderer.
 
 - Private car: [BMW M4 Competition M Package](https://sketchfab.com/3d-models/bmw-m4-competition-m-package-5c0a2dafb1ad408d9fc9eeef9aee531b) by SRT Performance, [CC BY 4.0](https://creativecommons.org/licenses/by/4.0/). Optimized GLB from [car-mod-saas](https://github.com/lukaizj/car-mod-saas/blob/main/public/models/ATTRIBUTION.md). Vehicle model supplied by the credited creator.
+
+- Paraglider with Harness and Whitewater Raft by [Vinish.Dev](https://vinish.dev/free-3d-models/), [CC BY 4.0](https://creativecommons.org/licenses/by/4.0/). The original GLBs are used with in-game transforms. Source pages for [paragliders](https://vinish.dev/free-3d-models/airships-and-gliders) and [rafts](https://vinish.dev/free-3d-models/canoes-kayaks-and-rafts).

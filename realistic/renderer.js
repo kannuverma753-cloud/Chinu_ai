@@ -305,11 +305,15 @@ function aim(node, child, point, strength) {
 function pose(model, who, c, state, stamp) {
   const { vrm, actions, mixer } = model;
   const kind = c.pose?.k, time = state.t, moving = c.spd > .15;
-  const transition = c.vehicleEnter != null && time-c.vehicleEnter < .72;
+  const data=c.pose?.data||{};
+  const seated=['sit','carP','glide','raftRow'].includes(kind);
+  const driver=['carD','bike','pedal'].includes(kind);
+  const transition = c.vehicleEnter != null && time-c.vehicleEnter < .72 &&
+    !['carD','carP','bike','pillion','pedal','carrier'].includes(kind);
   const clip = transition ? 'Sitting_Enter' : kind === 'vehicleExit' ? 'Sitting_Exit' : kind === 'dance' ? 'Dance_Loop' :
-    kind === 'sit' ? 'Sitting_Idle_Loop' :
+    seated ? 'Sitting_Idle_Loop' :
     ['carD', 'carP', 'bike', 'pillion', 'ride', 'pedal'].includes(kind) ? 'Driving_Loop' :
-    !c.ground ? 'Jump_Loop' : c.crouch ? (moving ? 'Crouch_Fwd_Loop' : 'Crouch_Idle_Loop') :
+    (!c.ground||kind==='bungeeHang') ? 'Jump_Loop' : c.crouch ? (moving ? 'Crouch_Fwd_Loop' : 'Crouch_Idle_Loop') :
     c.spd > 5 ? 'Sprint_Loop' : c.spd > 2.5 ? 'Jog_Fwd_Loop' : moving ? 'Walk_Loop' : 'Idle_Loop';
   const dt = model.stamp < 0 ? 0 : Math.max(0, Math.min(.1, (stamp - model.stamp) / 30));
   for (const [node, q] of model.proceduralRest || []) node.quaternion.copy(q);
@@ -340,13 +344,25 @@ function pose(model, who, c, state, stamp) {
     if (!arm || !elbow || !hand) continue;
     const waving = kind === 'wave' && side === 'right';
     const reaching = hold && Math.sign(localX) === sign;
-    if (!waving && !reaching && !face && kind !== 'heart') continue;
+    const harness=kind==='glide',rowing=kind==='raftRow';
+    if (!waving && !reaching && !face && !driver && !harness && !rowing && kind !== 'heart') continue;
     remember(arm); remember(elbow);
     arm.getWorldPosition(target);
     target.x = reaching ? Math.max(-.48, Math.min(.48, localX * .5)) : sign * (waving ? .44 : .18);
     target.y = reaching ? Math.min(c.y,partner.y) - c.y + .93 - (model.floor||0)
       : target.y + (waving ? .28 + Math.sin(time * 14) * .05 : kind === 'heart' ? -.08 : -.16);
     target.z = waving ? .13 : reaching ? localZ*.5+.13 : .35;
+    if(driver){
+      target.x=sign*.18+(data.steer||0)*.07;
+      target.y-=.22+sign*(data.steer||0)*.23;
+      target.z=kind==='carD'?.47:.56;
+    }else if(harness){
+      target.x=sign*.23;target.y+=.14;target.z=.21;
+    }else if(rowing){
+      const side=data.side||1,stroke=data.stroke||0;
+      target.x=side*(sign===side?.47:.19);target.y+=sign===side?-.18:.08;
+      target.z=.27+Math.sin(stroke)*.17;
+    }
     for (let pass = 0; pass < 3; pass++) {
       aim(arm, hand, target, blend * .65);
       aim(elbow, hand, target, blend * .75);
@@ -360,13 +376,25 @@ function pose(model, who, c, state, stamp) {
       bone.quaternion.multiply(new Quaternion().setFromAxisAngle(zAxis, (who === 'Komal' ? .12 : -.12) * blend));
     }
   }
+  if(kind==='pedal'){
+    for(const [side,angle] of [['left',0],['right',Math.PI]]){
+      const thigh=get(side+'UpperLeg'),calf=get(side+'LowerLeg'),foot=get(side+'Foot');
+      if(!thigh||!calf||!foot)continue;
+      remember(thigh);remember(calf);
+      const phase=(data.pedal||0)+angle,base=thigh.getWorldPosition(new Vector3());
+      const pedal=base.clone().add(new Vector3(0,-.53+Math.sin(phase)*.14,.23+Math.cos(phase)*.14));
+      aim(thigh,foot,pedal,.62);aim(calf,foot,pedal,.80);
+    }
+  }
   const blink = Math.max(0, 1 - Math.abs((time + (who === 'Komal' ? 1.8 : 0)) % 4.1 - 3.8) * 17);
   vrm.expressionManager?.setValue('blink', kind === 'kiss' ? Math.max(blink, blend * .8) : blink);
   vrm.expressionManager?.setValue('happy', face || hold ? .45 : .12);
   vrm.expressionManager?.setValue('ou', kind === 'kiss' ? blend*.12 : 0);
   vrm.update(dt);
   vrm.scene.updateMatrixWorld(true);
-  model.planted=c.ground&&!transition&&!['carD','carP','bike','pillion','ride','pedal','carrier','sit','vehicleExit'].includes(kind);
+  model.planted=c.ground&&!transition&&!seated&&!['carD','bike','pillion','ride','pedal','carrier','bungeeHang','vehicleExit'].includes(kind);
+  const hips=get('hips');
+  model.seatOffset=Number.isFinite(data.hipY)&&hips?data.hipY-c.y-hips.getWorldPosition(new Vector3()).y:0;
   if(!model.planted)model.floor=0;
   model.stamp = stamp;
 }
@@ -380,6 +408,7 @@ function drawParts(gl, draw, model, basis, stamp, vehicle) {
     return gpu;
   });
   const root=new Matrix4().fromArray(basis);
+  if(model.seatOffset)root.elements[13]+=model.seatOffset;
   if(model.planted){
     const sole=Math.min(...buffers.map(gpu=>gpu.sole));
     if(Number.isFinite(sole)){
@@ -405,10 +434,11 @@ function drawAvatar(gl, draw, who, c, state, matrix) {
   const model = assets.get(who);
   if (!model) return false;
   const stamp = Math.floor(state.t * 30);
-  if (stamp !== model.stamp || state !== model.state) {
+  if (stamp !== model.stamp || state !== model.state || model.poseKey !== c.pose?.k) {
     if (model.state !== state) { model.stamp = -1; for (const part of model.parts) { const gpu = part.contexts.get(gl); if (gpu) gpu.stamp = undefined; } }
     pose(model, who, c, state, stamp);
     model.state = state;
+    model.poseKey = c.pose?.k;
   }
   drawParts(gl, draw, model, matrix, stamp);
   return true;
@@ -795,4 +825,31 @@ function drawExterior(gl, draw, building, basis){
   drawParts(gl,draw,model,matrix.elements,0);
   return true;
 }
-window.ChinuRealistic = { start, drawAvatar, drawVehicle, vehicleFiles, startPrivateCar: () => loadVehicle('bmw-m4','coupe'), createForest: createHimachalForest, drawReliefMap, startCrowd, drawNpc, clearCrowd, startExteriors, hasExterior, drawExterior };
+const activityMeshes = new Map();
+let activityReady;
+function startActivities() {
+  activityReady ??= Promise.all(['paraglider','whitewater-raft'].map(async key => {
+    try {
+      const {scene} = await load(key + '.glb');
+      scene.updateMatrixWorld(true);
+      const box = new Box3().setFromObject(scene), center = box.getCenter(new Vector3());
+      const parts = meshes(scene);
+      if (!parts.length || box.isEmpty()) return false;
+      const offset = new Matrix4().makeTranslation(-center.x, -box.min.y, -center.z);
+      activityMeshes.set(key, {parts, offset});
+      return true;
+    } catch (error) {
+      console.warn('Chinu activity model', key, error);
+      return false;
+    }
+  })).then(results => results.every(Boolean));
+  return activityReady;
+}
+function drawActivity(gl, draw, key, basis) {
+  const model = activityMeshes.get(key);
+  if (!model) { startActivities(); return false; }
+  const transform = new Matrix4().fromArray(basis).multiply(model.offset);
+  drawParts(gl, draw, model, transform.elements, 0);
+  return true;
+}
+window.ChinuRealistic = { start, drawAvatar, drawVehicle, vehicleFiles, startPrivateCar: () => loadVehicle('bmw-m4','coupe'), createForest: createHimachalForest, drawReliefMap, startCrowd, drawNpc, clearCrowd, startExteriors, hasExterior, drawExterior, startActivities, drawActivity };
