@@ -8,3 +8,11 @@
 
 - Chinu radio instrumentals Pangong at Dusk, A Road for Two, and Snowlight Waltz are original synthesized arrangements included for offline playback. The source score and renderer are in `tools/render_radio.py`.
 - The online romance list opens publisher-hosted videos from YRF Music, Saregama Music, and Epriix Music. Those recordings are hosted on YouTube.
+
+- NPC meshes, textures and motion clips: Casual Walker, Dog Walker and Hiker by tevy, release v1, CC0 1.0. [Casual Walker](https://tevy.dev/models/casual-walker) · [Dog Walker](https://tevy.dev/models/dog-walker) · [Hiker](https://tevy.dev/models/hiker)
+
+- Valley material atlas converted from Poly Haven CC0 textures: [Worn Asphalt](https://polyhaven.com/a/worn_asphalt), [Wood Planks](https://polyhaven.com/a/wood_planks), [Stone Wall 03](https://polyhaven.com/a/stone_wall_03) and [Wooden Rough Planks](https://polyhaven.com/a/wooden_rough_planks).
+
+- Exterior meshes: [Two-Storey Wooden House](https://tevy.dev/models/village-house) v2 and [Ski Lodge](https://tevy.dev/models/ski-lodge) v1 by tevy, CC0 1.0. Texture encoding converted to PNG for the Android renderer.
+
+- Private car: [BMW M4 Competition M Package](https://sketchfab.com/3d-models/bmw-m4-competition-m-package-5c0a2dafb1ad408d9fc9eeef9aee531b) by SRT Performance, [CC BY 4.0](https://creativecommons.org/licenses/by/4.0/). Optimized GLB from [car-mod-saas](https://github.com/lukaizj/car-mod-saas/blob/main/public/models/ATTRIBUTION.md). Vehicle model supplied by the credited creator.

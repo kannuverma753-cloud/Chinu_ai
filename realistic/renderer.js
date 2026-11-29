@@ -1,22 +1,31 @@
-import { AnimationClip, AnimationMixer, Box3, LoopOnce, LoadingManager, Matrix4, Quaternion, QuaternionKeyframeTrack, Vector3, VectorKeyframeTrack } from 'three';
+import { AnimationClip, AnimationMixer, Box3, BufferAttribute, BufferGeometry, InstancedMesh, LoopOnce, LoadingManager, Matrix4, Quaternion, QuaternionKeyframeTrack, Vector3, VectorKeyframeTrack } from 'three';
+import { clone as cloneSkeleton } from 'three/addons/utils/SkeletonUtils.js';
+import { MeshoptDecoder } from 'three/addons/libs/meshopt_decoder.module.js';
 import { GLTFLoader } from 'three/addons/loaders/GLTFLoader.js';
 import { VRMLoaderPlugin, VRMUtils } from '@pixiv/three-vrm';
 
 const base = new URL('realistic/assets/', document.baseURI);
 const manager = new LoadingManager().setURLModifier(url =>
   url.endsWith('/Textures/colormap.png') ? new URL('car-colormap.png', base).href : url);
-const loader = new GLTFLoader(manager).register(parser => new VRMLoaderPlugin(parser));
+const loader = new GLTFLoader(manager).setMeshoptDecoder(MeshoptDecoder).register(parser => new VRMLoaderPlugin(parser));
 const assets = new Map();
 const textures = new WeakMap();
-let started = false;
+let avatarReady;
 let animationSource;
 const vehicleFiles = { bike: 'motorcycle', jeep: 'suv-luxury', coupe: 'sedan-sports' };
-const variants = { suv: 'jeep', sedan: 'coupe', 'hatchback-sports': 'coupe' };
-const pendingModels = new Set();
+const variants = { suv: 'jeep', sedan: 'coupe', 'hatchback-sports': 'coupe', 'bmw-m4': 'coupe' };
+const pendingModels = new Map();
 function loadVehicle(key, type) {
-  if (pendingModels.has(key)) return;
-  pendingModels.add(key);
-  queued(key, load((vehicleFiles[key] || key) + '.glb').then(gltf => vehicle(gltf.scene, type)));
+  if (pendingModels.has(key)) return pendingModels.get(key);
+  const loading = load((vehicleFiles[key] || key) + '.glb').then(gltf => {
+    assets.set(key, vehicle(gltf.scene, type, key));
+    return true;
+  }).catch(error => {
+    console.warn('Chinu vehicle', key, error);
+    return false;
+  });
+  pendingModels.set(key, loading);
+  return loading;
 }
 const joints = {
   pelvis: 'hips', spine_01: 'spine', spine_02: 'chest', spine_03: 'upperChest',
@@ -33,16 +42,22 @@ function queued(key, promise) {
   promise.then(value => assets.set(key, value)).catch(error => console.warn('Chinu asset', key, error));
 }
 function start() {
-  if (started) return;
-  started = true;
+  if (avatarReady) return avatarReady;
   animationSource = load('animations.glb').catch(error => {
     console.warn('Chinu animation library', error);
     return null;
   });
-  for (const [who, file] of [['Cheeku', 'avatar-a.vrm'], ['Komal', 'avatar-b.vrm']]) {
-    queued(who, Promise.all([load(file), animationSource]).then(([gltf, source]) => avatar(gltf, source)));
-  }
-
+  avatarReady = Promise.all([['Cheeku', 'avatar-a.vrm'], ['Komal', 'avatar-b.vrm']].map(async ([who, file]) => {
+    try {
+      const [gltf, source] = await Promise.all([load(file), animationSource]);
+      assets.set(who, avatar(gltf, source));
+      return true;
+    } catch (error) {
+      console.warn('Chinu avatar', who, error);
+      return false;
+    }
+  })).then(results => results.every(Boolean));
+  return avatarReady;
 }
 function retarget(source, vrm, clip) {
   const tracks = [];
@@ -129,7 +144,7 @@ function splitMotorcycleWheels(scene) {
     parent.remove(mesh);
   }
 }
-function vehicle(scene, kind) {
+function vehicle(scene, kind, key) {
   if (kind === 'bike') splitMotorcycleWheels(scene);
   scene.updateMatrixWorld(true);
   const box = new Box3().setFromObject(scene), size = box.getSize(new Vector3());
@@ -143,6 +158,23 @@ function vehicle(scene, kind) {
   const parts = meshes(scene);
   for (const part of parts) {
     const { mesh } = part;
+    if (key === 'bmw-m4') {
+      const material=mesh.material;
+      const name=(material.name || '').toLowerCase();
+      mesh.userData.privateCarSurface=true;
+      mesh.userData.paintDecal=name.includes('livery');
+      if(name.includes('windows')||name.includes('headlight')){
+        material.color.setRGB(name.includes('windows')?.125:.19,.22,.29);
+        material.roughness=.23;
+        material.metalness=.12;
+        material.transparent=false;
+        material.opacity=1;
+        material.alphaTest=0;
+      }else if(name.includes('body')||name.includes('white')||name.includes('livery')){
+        material.roughness=Math.max(.25,material.roughness);
+        material.metalness=.17;
+      }
+    }
     if (mesh.userData.wheelPivot || /^wheel-(front|back)-(left|right)/.test(mesh.name)) {
       part.wheel = { pivot: mesh.userData.wheelPivot || new Vector3(),
         front: !!mesh.userData.frontWheel || mesh.name.startsWith('wheel-front') };
@@ -197,6 +229,7 @@ function meshBuffer(gl, part) {
   const value = { b, elements, n: index?.length ?? position.count, out, position, normal,
     elementType: index instanceof Uint32Array ? gl.UNSIGNED_INT : index instanceof Uint8Array ? gl.UNSIGNED_BYTE : gl.UNSIGNED_SHORT,
     tex: image ? texture(gl, image) : null, tint: mat.color?.toArray() || [1, 1, 1],
+    privateCarSurface: !!mesh.userData.privateCarSurface, paintDecal: !!mesh.userData.paintDecal,
     roughness: mat.roughness ?? .78, metallic: mat.metalness ?? 0,
     alphaCutoff: mat.alphaTest || (mat.transparent ? .3 : 0), gloss: .05 + .55 * (1 - (mat.roughness ?? .8)),
   };
@@ -283,7 +316,8 @@ function pose(model, who, c, state, stamp) {
   model.proceduralRest = [];
   const action = actions.get(clip);
   if (action && action !== model.action) {
-    action.reset().setEffectiveWeight(1).fadeIn(.16).play();
+    action.reset().setEffectiveWeight(1).play();
+    if (model.action) action.fadeIn(.16);
     if (transition || kind === 'vehicleExit') action.setLoop(LoopOnce,1).clampWhenFinished = true;
     model.action?.fadeOut(.16);
     model.action = action;
@@ -369,7 +403,7 @@ function drawParts(gl, draw, model, basis, stamp, vehicle) {
 function drawAvatar(gl, draw, who, c, state, matrix) {
   start();
   const model = assets.get(who);
-  if (!model) return;
+  if (!model) return false;
   const stamp = Math.floor(state.t * 30);
   if (stamp !== model.stamp || state !== model.state) {
     if (model.state !== state) { model.stamp = -1; for (const part of model.parts) { const gpu = part.contexts.get(gl); if (gpu) gpu.stamp = undefined; } }
@@ -377,12 +411,388 @@ function drawAvatar(gl, draw, who, c, state, matrix) {
     model.state = state;
   }
   drawParts(gl, draw, model, matrix, stamp);
+  return true;
+}
+const privatePlates=new WeakMap();
+function privatePlate(gl){
+  if(privatePlates.has(gl))return privatePlates.get(gl);
+  const canvas=document.createElement('canvas');
+  canvas.width=512;canvas.height=128;
+  const ink=canvas.getContext('2d');
+  ink.fillStyle='#e8e9df';ink.fillRect(0,0,512,128);
+  ink.strokeStyle='#242b30';ink.lineWidth=7;ink.strokeRect(5,5,502,118);
+  ink.fillStyle='#203d66';ink.fillRect(16,16,42,96);
+  ink.fillStyle='#f5f5f0';ink.font='bold 19px system-ui';ink.textAlign='center';ink.fillText('IND',37,75);
+  ink.fillStyle='#101619';ink.font='700 61px Arial, sans-serif';ink.textBaseline='middle';
+  ink.fillText('HR 26 26 25',280,65,425);
+  const verts=[],points=[[-.295,-.068,0,1],[.295,-.068,1,1],[.295,.068,1,0],[-.295,.068,0,0]];
+  for(const i of [0,1,2,0,2,3]){
+    const [x,y,u,v]=points[i];verts.push(x,y,0,0,0,1,1,1,1,u,v);
+  }
+  const b=gl.createBuffer();gl.bindBuffer(gl.ARRAY_BUFFER,b);gl.bufferData(gl.ARRAY_BUFFER,new Float32Array(verts),gl.STATIC_DRAW);
+  const mesh={b,n:6,tex:texture(gl,canvas),alphaCutoff:0,privateCarSurface:true};
+  privatePlates.set(gl,mesh);
+  return mesh;
 }
 function drawVehicle(gl, draw, v, basis) {
   const key = variants[v.variant] === v.type ? v.variant : v.type;
   loadVehicle(key,v.type);
   const model = assets.get(key);
   if (!model) return;
-  drawParts(gl, draw, model, new Matrix4().fromArray(basis).multiply(model.correction).elements, 0, v);
+  const root=new Matrix4().fromArray(basis);
+  drawParts(gl, draw, model, root.clone().multiply(model.correction).elements, 0, v);
+  if(v.privateM4&&key==='bmw-m4'){
+    const plaque=privatePlate(gl);
+    draw(plaque,root.clone().multiply(new Matrix4().makeTranslation(0,.48,2.27)).elements,[1,1,1],.25);
+    draw(plaque,root.clone().multiply(new Matrix4().makeTranslation(0,.72,-2.27)).multiply(new Matrix4().makeRotationY(Math.PI)).elements,[1,1,1],.25);
+  }
+  return true;
 }
-window.ChinuRealistic = { start, drawAvatar, drawVehicle, vehicleFiles };
+/* Himachal forest batches. Uses Three.js geometry and instance transforms with the
+   game's existing depth, lighting and fog pass so scenery and players share depth. */
+function createHimachalForest(gl) {
+  const instancing = gl.getExtension("ANGLE_instanced_arrays");
+  if (!instancing) return null;
+
+  const templates = new Map();
+  const buckets = new Map();
+  const transform = new Matrix4();
+  let batches = [];
+
+  function dispose() {
+    for (const batch of batches) {
+      gl.deleteBuffer(batch.offsets);
+      batch.instances.dispose();
+    }
+    for (const template of templates.values()) {
+      if (template.mesh) gl.deleteBuffer(template.mesh.b);
+      template.geometry.dispose();
+    }
+    batches = [];
+    templates.clear();
+    buckets.clear();
+  }
+
+  function add(type, x, y, z, scale, vertices) {
+    if (!templates.has(type)) {
+      const local = Float32Array.from(vertices);
+      for (let i = 0; i < local.length; i += 11) {
+        local[i] = (local[i] - x) / scale;
+        local[i + 1] = (local[i + 1] - y) / scale;
+        local[i + 2] = (local[i + 2] - z) / scale;
+      }
+      const geometry = new BufferGeometry();
+      const interleaved = local;
+      geometry.setAttribute("position", new BufferAttribute(Float32Array.from(
+        {length: local.length / 11 * 3},
+        (_, i) => local[Math.floor(i / 3) * 11 + i % 3]
+      ), 3));
+      templates.set(type, {geometry, interleaved});
+    }
+    const gx = Math.floor(x / 64), gz = Math.floor(z / 64);
+    const key = type + ":" + gx + ":" + gz;
+    if (!buckets.has(key)) buckets.set(key, {type, gx, gz, points: []});
+    buckets.get(key).points.push([x, y, z, scale]);
+  }
+
+  function upload(makeMesh) {
+    for (const {type, gx, gz, points} of buckets.values()) {
+      const template = templates.get(type);
+      const {geometry, interleaved} = template;
+      template.mesh ||= makeMesh(interleaved);
+      const instances = new InstancedMesh(geometry, undefined, points.length);
+      const offsets = gl.createBuffer();
+      const packed = new Float32Array(points.length * 4);
+      points.forEach(([x, y, z, scale], index) => {
+        transform.makeScale(scale, scale, scale).setPosition(x, y, z);
+        instances.setMatrixAt(index, transform);
+        const m = instances.instanceMatrix.array;
+        const i = index * 16;
+        packed.set([m[i + 12], m[i + 13], m[i + 14], m[i]], index * 4);
+      });
+      gl.bindBuffer(gl.ARRAY_BUFFER, offsets);
+      gl.bufferData(gl.ARRAY_BUFFER, packed, gl.STATIC_DRAW);
+      batches.push({mesh: template.mesh, offsets, instances, x: gx * 64 + 32, z: gz * 64 + 32});
+    }
+    buckets.clear();
+  }
+
+  function draw(program, bind, x, z, distance, shadow = false) {
+    const location = program.a("instanceTransform");
+    if (location < 0) return;
+    gl.enableVertexAttribArray(location);
+    instancing.vertexAttribDivisorANGLE(location, 1);
+    try {
+      for (const batch of batches) {
+        if (Math.hypot(batch.x - x, batch.z - z) > distance + 49) continue;
+        bind(program, batch.mesh, shadow);
+        gl.bindBuffer(gl.ARRAY_BUFFER, batch.offsets);
+        gl.vertexAttribPointer(location, 4, gl.FLOAT, false, 16, 0);
+        instancing.drawArraysInstancedANGLE(gl.TRIANGLES, 0, batch.mesh.n, batch.instances.count);
+      }
+    } finally {
+      instancing.vertexAttribDivisorANGLE(location, 0);
+      gl.disableVertexAttribArray(location);
+      gl.vertexAttrib4f(location, 0, 0, 0, 1);
+    }
+  }
+
+  return {add, upload, draw, dispose, has: type => templates.has(type)};
+}
+
+/* An oblique, height-sampled map drawn at the display resolution. */
+function drawReliefMap(canvas, data, view) {
+  const context = canvas.getContext("2d");
+  const width = canvas.width, height = canvas.height;
+  const {x, z, range, compact} = view;
+  const scale = Math.min(width, height) / (2 * range);
+  const pitch = compact ? .83 : .8;
+  const baseline = data.height(x, z);
+  const project = (wx, wz, elevation = data.height(wx, wz)) => [
+    width / 2 + (wx - x) * scale,
+    height / 2 + (wz - z) * scale * pitch - Math.max(-range*.55,Math.min(range*.55,elevation-baseline)) * scale * .33
+  ];
+  const polygon = (points, fill, stroke) => {
+    context.beginPath();
+    points.forEach(([px, py], i) => i ? context.lineTo(px, py) : context.moveTo(px, py));
+    context.closePath();
+    if (fill) {context.fillStyle = fill;context.fill();}
+    if (stroke) {context.strokeStyle = stroke;context.stroke();}
+  };
+
+  context.clearRect(0, 0, width, height);
+  context.save();
+  if (compact) {
+    context.beginPath();
+    context.arc(width / 2, height / 2, width / 2 - 2, 0, Math.PI * 2);
+    context.clip();
+  }
+  context.fillStyle = "#1b2c35";
+  context.fillRect(0, 0, width, height);
+  const columns = compact ? 14 : 32;
+  const step = Math.max(3, 2.65 * Math.max(width, height) / scale / 2 / columns);
+  const halfX = Math.ceil(width / scale / step / 2) + 1;
+  const halfZ = Math.ceil(height / scale / pitch / step / 2) + 3;
+  const startX = Math.floor(x / step) * step;
+  const startZ = Math.floor(z / step) * step;
+  const grid = [];
+  for (let j = -halfZ; j <= halfZ; j++) {
+    const row = [];
+    for (let i = -halfX; i <= halfX; i++) {
+      const wx = startX + i * step, wz = startZ + j * step;
+      const e = data.height(wx, wz);
+      row.push({e, p:project(wx, wz, e)});
+    }
+    grid.push(row);
+  }
+  context.lineWidth = compact ? 1 : 1.2;
+  for (let j = 0; j + 1 < grid.length; j++) {
+    for (let i = 0; i + 1 < grid[j].length; i++) {
+      const a = grid[j][i], b = grid[j][i + 1], c = grid[j + 1][i + 1], d = grid[j + 1][i];
+      const elev = (a.e + b.e + c.e + d.e) / 4;
+      const slope = Math.max(-12, Math.min(14, (a.e - c.e) / step * 12));
+      const snow = Math.max(0, Math.min(38, (elev - baseline - 6) * 1.6)) + data.snow * 8;
+      const light = Math.round(30 + slope + snow);
+      const contour = Math.floor(Math.min(a.e,b.e,c.e,d.e)/6)!==Math.floor(Math.max(a.e,b.e,c.e,d.e)/6);
+      const color = "hsl(" + (156 + snow * 1.2) + " 22% " + light + "%)";
+      polygon([a.p,b.p,c.p,d.p], color, color);
+      if (contour) polygon([a.p,b.p,c.p,d.p], null, "#b7d2c326");
+    }
+  }
+
+  const road = data.road;
+  context.lineCap = context.lineJoin = "round";
+  context.beginPath();
+  road.forEach(([wx,wz],i)=>{
+    const spot = project(wx,wz,data.height(wx,wz)+.45);
+    if(i===0)context.moveTo(...spot);else context.lineTo(...spot);
+  });
+  context.strokeStyle = "#172325";
+  context.lineWidth = compact ? 14 : Math.max(7, scale * 6);
+  context.stroke();
+  context.strokeStyle = "#ecd8ac";
+  context.lineWidth *= .61;
+  context.stroke();
+  context.strokeStyle = "#ffefcf";
+  context.lineWidth = compact ? 1 : 1.6;
+  context.setLineDash([4,5]);context.stroke();context.setLineDash([]);
+
+  if (data.route) {
+    const trace = (points, color, size, dash = []) => {
+      context.beginPath();
+      points.forEach(([x, z], i) => {
+        const p = project(x, z, data.height(x, z) + .63);
+        if (i) context.lineTo(...p); else context.moveTo(...p);
+      });
+      context.strokeStyle = color;
+      context.lineWidth = size;
+      context.setLineDash(dash);
+      context.stroke();
+      context.setLineDash([]);
+    };
+    trace(data.route.road, "#2e153d", compact ? 10 : 12);
+    trace(data.route.road, "#e38cff", compact ? 5.5 : 7);
+    trace(data.route.approach, "#f8c9ff", 3, [3, 4]);
+    trace(data.route.finish, "#f8c9ff", 3, [3, 4]);
+  }
+
+  const hits = [], labels = [];
+  const markers = [...data.markers].sort((a,b)=>Number(b.kind==="Waypoint")-Number(a.kind==="Waypoint"));
+  for(const marker of markers){
+    const [px,py] = project(marker.x,marker.z);
+    if(px<8||px>width-8||py<8||py>height-8)continue;
+    const size = compact ? 4 : Math.max(8,Math.min(16,scale*3.5));
+    const isBuilding = marker.kind==="Home"||marker.kind==="Hotel"||marker.kind==="Café";
+    if(isBuilding){
+      polygon([[px-size,py],[px,py-size*.5],[px+size,py],[px,py+size*.55]],"#15222290");
+      polygon([[px-size,py-size*.6],[px,py-size*.08],[px,py+size*.45],[px-size,py]],"#986747");
+      polygon([[px,py-size*.08],[px+size,py-size*.6],[px+size,py],[px,py+size*.45]],"#714d3b");
+      polygon([[px-size,py-size*.6],[px,py-size*1.4],[px+size,py-size*.6],[px,py-size*.08]],marker.color);
+    }else{
+      context.fillStyle=marker.color;context.beginPath();context.arc(px,py,size*.65,0,Math.PI*2);context.fill();
+    }
+    if(!compact){
+      hits.push({marker,x:px,y:py});
+      if(range<95||marker.id===data.selected){
+        context.font="600 "+Math.max(12,Math.round(width/47))+"px system-ui";
+        context.textAlign="center";context.lineWidth=3;
+        const half = context.measureText(marker.name).width / 2 + 3;
+        const y = py + size + 13;
+        if(!labels.some(label=>Math.abs(label.x-px)<label.half+half&&Math.abs(label.y-y)<22)){
+          labels.push({x:px,y,half});
+          context.strokeStyle="#182327";context.fillStyle="#fff4df";
+          context.strokeText(marker.name,px,y);
+          context.fillText(marker.name,px,y);
+        }
+      }
+    }
+  }
+  for(const player of data.players){
+    const p=project(player.x,player.z,data.height(player.x,player.z)+.6);
+    const dx=p[0]-width/2,dz=p[1]-height/2;
+    const limit=compact?Math.min(1,(width/2-13)/(Math.hypot(dx,dz)||1)):1;
+    context.save();context.translate(width/2+dx*limit,height/2+dz*limit);context.rotate(-player.yaw);
+    polygon([[0,9],[-6,-6],[0,-3],[6,-6]],player.color,"#17252b");context.restore();
+  }
+  context.textAlign="center";context.font="700 13px system-ui";
+  context.fillStyle="#eff9f1";context.fillText("N",width/2,compact?19:23);
+  context.restore();
+  if(compact){
+    context.beginPath();context.arc(width/2,height/2,width/2-2,0,Math.PI*2);
+    context.strokeStyle="#d6e8d8";context.lineWidth=3;context.stroke();
+  }
+  return {hits, scale, pitch};
+}
+
+const crowdTemplates = new Map();
+const crowdActors = new Map();
+let crowdLoading;
+function startCrowd() {
+  if (crowdLoading) return crowdLoading;
+  crowdLoading = Promise.all(['casual-walker', 'dog-walker', 'hiker'].flatMap(style => [0, 1].map(async lod => {
+    const key = style + '-' + lod;
+    try {
+      crowdTemplates.set(key, await load('npc-' + key + '.glb'));
+      return true;
+    } catch (error) {
+      console.warn('Chinu NPC model', key, error);
+      return false;
+    }
+  }))).then(results => results.every(Boolean));
+  return crowdLoading;
+}
+function releaseCrowdActor(gl, actor) {
+  actor.mixer.stopAllAction();
+  actor.mixer.uncacheRoot(actor.scene);
+  for (const part of actor.parts) {
+    const buffer = part.contexts.get(gl);
+    if (buffer) {
+      gl.deleteBuffer(buffer.b);
+      if (buffer.elements) gl.deleteBuffer(buffer.elements);
+    }
+  }
+}
+function clearCrowd(gl) {
+  for (const actor of crowdActors.values()) releaseCrowdActor(gl, actor);
+  crowdActors.clear();
+}
+function drawNpc(gl, draw, npc, time, distance, matrix) {
+  startCrowd();
+  const style = npc.look.f ? 'hiker' : npc.type === 'uncle' || npc.still ? 'dog-walker' : 'casual-walker';
+  const detail = distance < 12 ? 0 : 1;
+  const key = style + '-' + detail;
+  const source = crowdTemplates.get(key);
+  if (!source) return false;
+  let actor = crowdActors.get(npc);
+  if (actor?.key !== key) {
+    if (actor) releaseCrowdActor(gl, actor);
+    const scene = cloneSkeleton(source.scene);
+    const mixer = new AnimationMixer(scene);
+    actor = {key, scene, mixer, parts: meshes(scene), stamp: -1,
+      actions: new Map(source.animations.map(clip => [clip.name.toLowerCase(), mixer.clipAction(clip)]))};
+    actor.legs = ['L', 'R'].map(side => ['thigh_', 'calf_', 'foot_'].map(name => scene.getObjectByName(name + side)));
+    crowdActors.set(npc, actor);
+  }
+  const stamp = Math.floor(time * (detail ? 12 : 24));
+  if (actor.stamp !== stamp) {
+    for (const [joint, rotation] of actor.seatedRest || []) joint.quaternion.copy(rotation);
+    actor.seatedRest = [];
+    const motion = npc.wave > 0 ? 'wave' : npc.spd > .12 ? 'walk' : npc.convo ? 'look_around' : 'idle';
+    const action = actor.actions.get(motion) || actor.actions.get('idle');
+    if (action && actor.action !== action) {
+      action.reset().setEffectiveWeight(1).play();
+      action.timeScale = motion === 'walk' ? Math.max(.6, Math.min(1.5, npc.spd / 1.2)) : 1;
+      if (actor.action) {actor.action.fadeOut(.2);action.fadeIn(.2);}
+      actor.action = action;
+    }
+    actor.mixer.update(actor.time == null ? 0 : Math.max(0, Math.min(.12, time - actor.time)));
+    actor.scene.updateMatrixWorld(true);
+    if (npc.sit) {
+      for (const [thigh, calf, foot] of actor.legs) {
+        if (!thigh || !calf || !foot) continue;
+        actor.seatedRest.push([thigh, thigh.quaternion.clone()], [calf, calf.quaternion.clone()]);
+        const knee = thigh.getWorldPosition(new Vector3()).add(new Vector3(0, -.08, .45));
+        aim(thigh, calf, knee, 1);
+        const heel = calf.getWorldPosition(new Vector3()).add(new Vector3(0, -.43, .025));
+        aim(calf, foot, heel, 1);
+      }
+      actor.scene.updateMatrixWorld(true);
+    }
+    actor.time = time;
+    actor.stamp = stamp;
+  }
+  drawParts(gl, draw, actor, matrix, stamp);
+  return true;
+}
+const exteriors = new Map();
+let exteriorLoad;
+function startExteriors() {
+  if (exteriorLoad) return exteriorLoad;
+  exteriorLoad = Promise.all(['village-house','ski-lodge'].map(async kind => {
+    try {
+      const {scene} = await load('world-' + kind + '.glb');
+      scene.updateMatrixWorld(true);
+      const box = new Box3().setFromObject(scene);
+      const center = box.getCenter(new Vector3()), size = box.getSize(new Vector3());
+      if (![size.x,size.y,size.z].every(n => Number.isFinite(n) && n > 0)) return false;
+      const parts = meshes(scene);
+      exteriors.set(kind,{parts,center,size,ground:box.min.y});
+      return parts.length>0;
+    } catch (error) {
+      console.warn('Chinu building model',kind,error);
+      return false;
+    }
+  })).then(results=>results.every(Boolean));
+  return exteriorLoad;
+}
+function hasExterior(kind) { return exteriors.has(kind); }
+function drawExterior(gl, draw, building, basis){
+  const model = exteriors.get(building.kind);
+  if (!model) return false;
+  const scaleX=building.w/model.size.x,scaleY=building.h/model.size.y,scaleZ=building.d/model.size.z;
+  const matrix=new Matrix4().fromArray(basis).scale(new Vector3(scaleX,scaleY,scaleZ));
+  matrix.multiply(new Matrix4().makeTranslation(-model.center.x,-model.ground,-model.center.z));
+  drawParts(gl,draw,model,matrix.elements,0);
+  return true;
+}
+window.ChinuRealistic = { start, drawAvatar, drawVehicle, vehicleFiles, startPrivateCar: () => loadVehicle('bmw-m4','coupe'), createForest: createHimachalForest, drawReliefMap, startCrowd, drawNpc, clearCrowd, startExteriors, hasExterior, drawExterior };
